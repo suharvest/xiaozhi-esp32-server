@@ -50,6 +50,7 @@ from core.utils.ui_selector import (
     format_tool_exec_reply,
     get_selection_prompts,
     has_explicit_target,
+    infer_select_param,
     is_interrogative_utterance,
     is_unrelated_read_question,
     parse_selection_reply,
@@ -1058,6 +1059,26 @@ class SelectionController:
                     or wg.classify_tool_result_state(raw, is_write=True)
                     == STATE_CONFIRMED_NOT_EXECUTED
                 ):
+                    if (
+                        not (
+                            isinstance(ask_spec.get("select_param"), str)
+                            and ask_spec["select_param"].strip()
+                        )
+                        and not ask_spec.get("awaiting_confirm")
+                    ):
+                        props, required, root_schema = self._get_tool_schema_info(tname)
+                        inferred_param = infer_select_param(
+                            targs,
+                            ask_spec.get("options") or [],
+                            props,
+                            required,
+                            root_schema=root_schema,
+                        )
+                        if inferred_param:
+                            ask_spec["select_param"] = inferred_param
+                            self.conn.logger.bind(tag=self.tag).info(
+                                f"[Selection] 依据工具 schema/入参自动推导 select_param: {tname}.{inferred_param}"
+                            )
                     ask_spec["id"] = f"sel_{uuid.uuid4().hex[:8]}"
                     ask_spec["created_at"] = time.monotonic()
                     ask_specs.append(ask_spec)

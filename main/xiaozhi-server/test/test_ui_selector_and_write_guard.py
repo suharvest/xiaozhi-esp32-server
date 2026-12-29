@@ -71,6 +71,7 @@ from core.utils.ui_selector import (  # noqa: E402
     format_tool_exec_reply,
     get_selection_prompts,
     has_explicit_target,
+    infer_select_param,
     parse_selection_reply,
     strip_syntax_to_target,
     validate_and_bind_selection_args,
@@ -2942,6 +2943,369 @@ def test_option_a_architectural_subtraction_6b_7m():
     _run_in_bg_loop(_run_m01_m02_m07_barriers)
 
 
+# ===========================================================================
+# 14. 回归：通用 select_param 推导（无显式 select_param 时覆盖 query_stock/stock_out/stock_in/search）
+# ===========================================================================
+def test_infer_select_param_unit_and_fail_closed():
+    cands_distinct = [
+        {"label": "光电传感器 E3Z", "sku": "SEN-E3Z", "detail": "SEN-E3Z"},
+        {"label": "温湿度传感器 SHT30", "sku": "SEN-SHT30", "detail": "SEN-SHT30"},
+    ]
+
+    # 1) query_stock / stock_out / stock_in / search / resolve_name
+    assert infer_select_param(
+        {"product_name": "传感器"},
+        cands_distinct,
+        {"product_name": {"type": "string"}},
+        ["product_name"],
+    ) == "product_name"
+    assert infer_select_param(
+        {"product_name": "传感器", "quantity": 2, "reason_category": "consume"},
+        cands_distinct,
+        {
+            "product_name": {"type": "string"},
+            "quantity": {"type": "integer"},
+            "reason_category": {"type": "string", "default": "consume"},
+            "variant": {"type": "string", "default": None},
+        },
+        ["product_name", "quantity"],
+    ) == "product_name"
+    assert infer_select_param(
+        {"query": "传感器", "entity_type": "material"},
+        cands_distinct,
+        {
+            "query": {"type": "string", "default": None},
+            "entity_type": {"type": "string", "default": "material"},
+        },
+        [],
+    ) == "query"
+    assert infer_select_param(
+        {},
+        cands_distinct,
+        {
+            "query": {"type": "string", "default": None},
+            "entity_type": {"type": "string", "default": "material"},
+        },
+        [],
+    ) == "query"
+    assert infer_select_param(
+        {"text": "传感器", "entity_type": "all"},
+        cands_distinct,
+        {"text": {"type": "string"}, "entity_type": {"type": "string", "default": "all"}},
+        ["text"],
+    ) == "text"
+
+    # 2) 非 label 参数无显式 value 时 fail-closed
+    assert infer_select_param(
+        {"batch_no": "B01"},
+        cands_distinct,
+        {"batch_no": {"type": "string"}},
+        ["batch_no"],
+    ) is None
+    assert infer_select_param(
+        {"item_id": "123"},
+        cands_distinct,
+        {"item_id": {"type": "string"}, "name": {"type": "string"}},
+        ["item_id"],
+    ) is None
+
+    # 3) 非 label 参数显式提供 value 时：唯一匹配放行，双同类型必填冲突则 fail-closed
+    cands_with_str_val = [
+        {"label": "传感器 A", "value": "SEN-A"},
+        {"label": "传感器 B", "value": "SEN-B"},
+    ]
+    assert infer_select_param(
+        {"item_id": "SEN", "quantity": 1},
+        cands_with_str_val,
+        {"item_id": {"type": "string"}, "quantity": {"type": "integer"}},
+        ["item_id", "quantity"],
+    ) == "item_id"
+    cands_with_int_val = [
+        {"label": "传感器 A", "value": 101},
+        {"label": "传感器 B", "value": 102},
+    ]
+    assert infer_select_param(
+        {"item_id": 1, "quantity": 2},
+        cands_with_int_val,
+        {"item_id": {"type": "integer"}, "quantity": {"type": "integer"}},
+        ["item_id", "quantity"],
+    ) is None
+
+    # 4) 双白名单参数均已传入且同为必填 -> 歧义 fail-closed
+    assert infer_select_param(
+        {"name": "传感器", "target_name": "仓库"},
+        cands_distinct,
+        {"name": {"type": "string"}, "target_name": {"type": "string"}},
+        ["name", "target_name"],
+    ) is None
+
+    # 5) 多候选 label 完全相同（如同名多规格） -> fail-closed，避免重复提交同一名称死循环
+    dup_label_cands = [
+        {"label": "螺栓", "sku": "BOLT-M4", "detail": "M4"},
+        {"label": "螺栓", "sku": "BOLT-M5", "detail": "M5"},
+    ]
+    assert infer_select_param(
+        {"product_name": "螺栓", "quantity": 1},
+        dup_label_cands,
+        {"product_name": {"type": "string"}, "quantity": {"type": "integer"}},
+        ["product_name", "quantity"],
+    ) is None
+
+    # 6) 含未支持 root schema 关键字 -> fail-closed
+    assert infer_select_param(
+        {"product_name": "传感器"},
+        cands_distinct,
+        {"product_name": {"type": "string"}},
+        ["product_name"],
+        root_schema={"type": "object", "properties": {"product_name": {"type": "string"}}, "anyOf": [{"required": ["product_name"]}]},
+    ) is None
+
+
+def test_ui_select_missing_select_param_repro_and_multi_tools():
+    """复现线上实测：query_stock(product_name="传感器") -> data.candidates (无 select_param) -> ui_select(index=1)。"""
+    query_stock_schema = {
+        "type": "function",
+        "function": {
+            "name": "query_stock",
+            "parameters": {
+                "type": "object",
+                "properties": {"product_name": {"type": "string"}},
+                "required": ["product_name"],
+            },
+        },
+    }
+    stock_out_schema = {
+        "type": "function",
+        "function": {
+            "name": "stock_out",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "product_name": {"type": "string"},
+                    "quantity": {"type": "integer"},
+                    "reason_category": {"type": "string", "default": "consume"},
+                },
+                "required": ["product_name", "quantity"],
+            },
+        },
+    }
+    stock_in_schema = {
+        "type": "function",
+        "function": {
+            "name": "stock_in",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "product_name": {"type": "string"},
+                    "quantity": {"type": "integer"},
+                    "reason_category": {"type": "string", "default": "purchase"},
+                },
+                "required": ["product_name", "quantity"],
+            },
+        },
+    }
+    search_schema = {
+        "type": "function",
+        "function": {
+            "name": "search",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string", "default": None},
+                    "entity_type": {"type": "string", "default": "material"},
+                },
+            },
+        },
+    }
+
+    ask_resp = json.dumps(
+        {
+            "ok": False,
+            "executed": False,
+            "say": "找到多个相似产品：光电传感器 E3Z（SEN-E3Z）、温湿度传感器 SHT30（SEN-SHT30）。请告诉我具体是哪个。",
+            "say_kind": "ask",
+            "data": {
+                "candidates": [
+                    {"name": "光电传感器 E3Z", "sku": "SEN-E3Z", "spec": "", "score": 93.8, "stock": None},
+                    {"name": "温湿度传感器 SHT30", "sku": "SEN-SHT30", "spec": "", "score": 92.7, "stock": None},
+                ]
+            },
+            "awaiting_confirm": None,
+        },
+        ensure_ascii=False,
+    )
+
+    # (a) 线上实测完整链路：query_stock("传感器") -> 推送 2 项选单 -> ui_select(index=1) -> 确定性直调 query_stock("温湿度传感器 SHT30")
+    def _run_query_stock_repro(loop):
+        llm = ScriptedLLM([
+            ("chunks", [("", [tool_call_chunk("tc1", "query_stock", {"product_name": "传感器"})])]),
+        ])
+        conn = make_conn(
+            features={"ui_selector": True},
+            tools=[query_stock_schema],
+            llm=llm,
+            tool_results=[
+                ActionResponse(action=Action.REQLLM, result=ask_resp),
+                ActionResponse(
+                    action=Action.REQLLM,
+                    result=json.dumps(
+                        {"ok": True, "executed": False, "say": "温湿度传感器 SHT30 当前库存 18 个，在 A2-03。"},
+                        ensure_ascii=False,
+                    ),
+                ),
+            ],
+        )
+        conn.loop = loop
+        conn.chat("看一下传感器库存。")
+
+        assert conn._pending_selection is not None
+        assert conn._pending_selection["action"] == "query_stock"
+        assert conn._pending_selection["select_param"] == "product_name"
+        sel_id = conn._pending_selection["id"]
+        drain_queue(conn.tts.tts_text_queue)
+
+        conn.handle_ui_select_event(
+            {"session_id": conn.session_id, "type": "ui_select", "id": sel_id, "index": 1, "action": "select"}
+        )
+
+        # 未退回 LLM，确定性直调 query_stock(product_name="温湿度传感器 SHT30")
+        assert len(llm.seen_messages) == 1, f"不应退回 LLM，实际 LLM 调用次数: {len(llm.seen_messages)}"
+        assert len(conn.func_handler.calls) == 2
+        second_call = conn.func_handler.calls[1]
+        assert second_call["name"] == "query_stock"
+        assert json.loads(second_call["arguments"]) == {"product_name": "温湿度传感器 SHT30"}
+        tts_txt = "".join(
+            it.content_detail for it in drain_queue(conn.tts.tts_text_queue) if it.content_type == ContentType.TEXT
+        )
+        assert "温湿度传感器 SHT30 当前库存 18 个" in tts_txt, tts_txt
+
+    _run_in_bg_loop(_run_query_stock_repro)
+
+    # (b) stock_out / stock_in / search 走同一通用推导逻辑
+    cases = [
+        (
+            stock_out_schema,
+            "stock_out",
+            {"product_name": "传感器", "quantity": 2, "reason_category": "consume"},
+            0,
+            {"product_name": "光电传感器 E3Z", "quantity": 2, "reason_category": "consume"},
+            {"ok": True, "executed": True, "say": "已出库 2 个光电传感器 E3Z。"},
+        ),
+        (
+            stock_in_schema,
+            "stock_in",
+            {"product_name": "传感器", "quantity": 5},
+            1,
+            {"product_name": "温湿度传感器 SHT30", "quantity": 5},
+            {"ok": True, "executed": True, "say": "已入库 5 个温湿度传感器 SHT30。"},
+        ),
+        (
+            search_schema,
+            "search",
+            {"query": "传感器", "entity_type": "material"},
+            1,
+            {"query": "温湿度传感器 SHT30", "entity_type": "material"},
+            {"ok": True, "executed": False, "say": "找到 1 条匹配：温湿度传感器 SHT30。"},
+        ),
+    ]
+    for schema, tname, init_args, pick_idx, expected_args, ok_payload in cases:
+        def _run_tool_case(loop, s=schema, name=tname, ia=init_args, idx=pick_idx, exp=expected_args, okp=ok_payload):
+            llm = ScriptedLLM([("chunks", [("", [tool_call_chunk("tc1", name, ia)])])])
+            conn = make_conn(
+                features={"ui_selector": True},
+                tools=[s],
+                llm=llm,
+                tool_results=[
+                    ActionResponse(action=Action.REQLLM, result=ask_resp),
+                    ActionResponse(action=Action.REQLLM, result=json.dumps(okp, ensure_ascii=False)),
+                ],
+            )
+            conn.loop = loop
+            conn.chat("测试多工具消歧")
+            assert conn._pending_selection is not None
+            sel_id = conn._pending_selection["id"]
+            drain_queue(conn.tts.tts_text_queue)
+            conn.handle_ui_select_event({"type": "ui_select", "id": sel_id, "index": idx, "action": "select"})
+            assert len(llm.seen_messages) == 1, f"{name} 不应退回 LLM"
+            assert len(conn.func_handler.calls) == 2
+            assert conn.func_handler.calls[1]["name"] == name
+            assert json.loads(conn.func_handler.calls[1]["arguments"]) == exp
+        _run_in_bg_loop(_run_tool_case)
+
+    # (c) 安全护栏：缺失必填 enum 参数或 awaiting_confirm 场景仍拒绝盲调写工具并退回 clarification_only
+    def _run_guardrails(loop):
+        strict_write_schema = {
+            "type": "function",
+            "function": {
+                "name": "stock_out",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "product_name": {"type": "string"},
+                        "quantity": {"type": "integer"},
+                        "reason": {"type": "string", "enum": ["scrap", "consume"]},
+                    },
+                    "required": ["product_name", "quantity", "reason"],
+                },
+            },
+        }
+        # 缺必填 reason：即使推导出了 select_param="product_name"，仍须因 missing_required:reason 退回澄清且禁写
+        llm1 = ScriptedLLM([
+            ("chunks", [("", [tool_call_chunk("tc1", "stock_out", {"product_name": "传感器", "quantity": 1})])]),
+            ("chunks", [("", [tool_call_chunk("tc_bad", "stock_out", {"product_name": "温湿度传感器 SHT30", "quantity": 1, "reason": "scrap"})])]),
+        ])
+        conn1 = make_conn(
+            features={"ui_selector": True},
+            tools=[strict_write_schema],
+            llm=llm1,
+            tool_results=[ActionResponse(action=Action.REQLLM, result=ask_resp)],
+        )
+        conn1.loop = loop
+        conn1.chat("出库一个传感器")
+        assert conn1._pending_selection is not None
+        assert conn1._pending_selection["select_param"] == "product_name"
+        sel_id1 = conn1._pending_selection["id"]
+        conn1.handle_ui_select_event({"type": "ui_select", "id": sel_id1, "index": 1, "action": "select"})
+        assert len(conn1.func_handler.calls) == 1, "缺必填 enum 时严禁盲调写工具"
+
+        # awaiting_confirm 非空且未显式指定 select_param：不自动推导 select_param，避免劫持 patch 确认流
+        awaiting_resp = json.dumps(
+            {
+                "ok": False,
+                "executed": False,
+                "say": "库里已有相近规格，要已有规格还是新建规格？",
+                "say_kind": "ask",
+                "data": {
+                    "candidates": [
+                        {"name": "传感器 E3Z", "sku": "SEN-E3Z", "spec": "NPN"},
+                        {"name": "传感器 SHT30", "sku": "SEN-SHT30", "spec": "I2C"},
+                    ]
+                },
+                "awaiting_confirm": {"patch": {"allow_new_variant": True}},
+            },
+            ensure_ascii=False,
+        )
+        llm2 = ScriptedLLM([
+            ("chunks", [("", [tool_call_chunk("tc1", "stock_in", {"product_name": "传感器", "quantity": 1})])]),
+            ("chunks", [("", [tool_call_chunk("da1", "direct_answer", {"response": "请确认是否使用已有规格或新建规格。"})])]),
+        ])
+        conn2 = make_conn(
+            features={"ui_selector": True},
+            tools=[stock_in_schema],
+            llm=llm2,
+            tool_results=[ActionResponse(action=Action.REQLLM, result=awaiting_resp)],
+        )
+        conn2.loop = loop
+        conn2.chat("入库一个传感器")
+        assert conn2._pending_selection is not None
+        assert conn2._pending_selection["select_param"] is None
+        sel_id2 = conn2._pending_selection["id"]
+        conn2.handle_ui_select_event({"type": "ui_select", "id": sel_id2, "index": 0, "action": "select"})
+        assert len(conn2.func_handler.calls) == 1, "awaiting_confirm 场景未经显式 select_param 不得盲调写工具"
+
+    _run_in_bg_loop(_run_guardrails)
+
+
 if __name__ == "__main__":
     test_parse_selection_reply()
     test_pure_syntactic_target_detection()
@@ -2964,4 +3328,6 @@ if __name__ == "__main__":
     test_r2_adversarial_majors_m02_to_m13()
     test_r3_structural_invariants_all_findings()
     test_option_a_architectural_subtraction_6b_7m()
+    test_infer_select_param_unit_and_fail_closed()
+    test_ui_select_missing_select_param_repro_and_multi_tools()
     print("\n全部通过 ✓")

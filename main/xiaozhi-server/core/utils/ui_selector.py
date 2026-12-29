@@ -249,6 +249,10 @@ _LABEL_ALLOWED_PARAM_NAMES = frozenset(
         "title",
         "display_name",
         "target_name",
+        "query",
+        "keyword",
+        "search_query",
+        "text",
     }
 )
 
@@ -862,6 +866,178 @@ def _is_non_label_param(param_name: str, prop_schema: Optional[Dict[str, Any]]) 
     return False
 
 
+def _option_value_for_param(
+    opt: Dict[str, Any], param_name: str, prop_schema: Optional[Dict[str, Any]]
+) -> Tuple[bool, Any]:
+    """判断单个候选项 opt 是否可按 prop_schema 合法绑定到 param_name，并返回绑定值。"""
+    if not isinstance(opt, dict) or not isinstance(prop_schema, dict):
+        return False, None
+    if "value" in opt and opt["value"] is not None:
+        val = opt["value"]
+        if _is_non_label_param(param_name, prop_schema) and _is_blank_or_empty_identifier_value(val):
+            return False, None
+    else:
+        if _is_non_label_param(param_name, prop_schema):
+            return False, None
+        label = opt.get("label")
+        if not isinstance(label, str) or not label.strip():
+            return False, None
+        val = label.strip()
+    if not _matches_schema_type(val, prop_schema):
+        return False, None
+    return True, val
+
+
+def _distinct_value_key(val: Any) -> str:
+    """生成类型区分的可哈希键，用于检验多候选项的绑定值是否互不相同。"""
+    if isinstance(val, bool):
+        return f"bool:{val}"
+    if isinstance(val, (int, float)):
+        return f"num:{val}"
+    if isinstance(val, str):
+        return f"str:{val}"
+    try:
+        return "json:" + json.dumps(val, sort_keys=True, ensure_ascii=False)
+    except Exception:
+        return f"repr:{repr(val)}"
+
+
+def infer_select_param(
+    base_args: Optional[Dict[str, Any]],
+    options: List[Dict[str, Any]],
+    props: Dict[str, Any],
+    required: Any = None,
+    *,
+    root_schema: Optional[Dict[str, Any]] = None,
+) -> Optional[str]:
+    """依据工具 JSON Schema、原调用参数（base_args）与候选结构推导唯一的消歧目标参数。
+
+    严格遵循 fail-closed 原则：
+    - schema 缺失或含未支持 root 关键字时返回 None；
+    - 所有未自带 opt["args"] 的候选项必须均能按目标参数 schema 合法绑定
+      （非 label 白名单参数必须显式提供 value），且多候选（>=2）时绑定值必须两两不同；
+    - 优先从原调用实际传入的非空 base_args 中推导唯一可绑定参数；若有多个，仅当恰好 1 个
+      为必填参数时收窄，否则视为歧义返回 None；
+    - 仅当 base_args 中无已传可绑定参数时，才在 schema 层面安全兜底：
+      1) 存在唯一缺失的必填可绑定参数；或
+      2) base_args 无任何非空非默认实参，且 schema 中恰好仅有 1 个白名单名称/查询类可绑定参数
+         （如 search(query=None)）。
+    """
+    if root_schema is not None:
+        if not isinstance(root_schema, dict):
+            return None
+        for rk in root_schema.keys():
+            if rk not in _SUPPORTED_ROOT_SCHEMA_KEYS:
+                return None
+        if "additionalProperties" in root_schema and not isinstance(
+            root_schema["additionalProperties"], bool
+        ):
+            return None
+        if root_schema.get("type") not in (None, "object"):
+            return None
+        raw_req = root_schema.get("required")
+        if raw_req is not None:
+            if not isinstance(raw_req, list) or not all(
+                isinstance(r, str) and r for r in raw_req
+            ):
+                return None
+            required = raw_req
+        else:
+            required = []
+
+    if required is None:
+        required = []
+    if not isinstance(required, list) or not all(
+        isinstance(r, str) and r for r in required
+    ):
+        return None
+    if not isinstance(props, dict) or not props:
+        return None
+    if not isinstance(options, list) or not options:
+        return None
+
+    unbound_opts = [
+        o for o in options
+        if not (isinstance(o, dict) and isinstance(o.get("args"), dict) and o.get("args"))
+    ]
+    if not unbound_opts:
+        return None
+
+    def _is_bindable(param_name: str) -> bool:
+        pinfo = props.get(param_name)
+        if not isinstance(pinfo, dict):
+            return False
+        keys = set()
+        for o in unbound_opts:
+            ok, val = _option_value_for_param(o, param_name, pinfo)
+            if not ok:
+                return False
+            keys.add(_distinct_value_key(val))
+        if len(unbound_opts) >= 2 and len(keys) < len(unbound_opts):
+            return False
+        return True
+
+    req_set = set(required)
+    norm_base = base_args if isinstance(base_args, dict) else {}
+
+    # 1) 优先从原调用实际传入的非空参数中推导（消歧必然针对刚传入的模糊参数）
+    passed_bindable: List[str] = []
+    for k, v in norm_base.items():
+        if not isinstance(k, str) or k not in props:
+            continue
+        if v is None or (isinstance(v, str) and not v.strip()):
+            continue
+        if _is_bindable(k):
+            passed_bindable.append(k)
+
+    if len(passed_bindable) == 1:
+        return passed_bindable[0]
+    if len(passed_bindable) > 1:
+        req_passed = [k for k in passed_bindable if k in req_set]
+        if len(req_passed) == 1:
+            return req_passed[0]
+        return None
+
+    # 2) base_args 中无已传可绑定参数：检查是否存在唯一缺失的必填可绑定参数
+    missing_req_bindable = [
+        k for k in required
+        if k in props
+        and (
+            k not in norm_base
+            or norm_base[k] is None
+            or (isinstance(norm_base[k], str) and not norm_base[k].strip())
+        )
+        and _is_bindable(k)
+    ]
+    if len(missing_req_bindable) == 1:
+        return missing_req_bindable[0]
+    if len(missing_req_bindable) > 1:
+        return None
+
+    # 3) 仅当 base_args 无任何非空非默认实参（如 search() / search(entity_type="material")）时，
+    #    若 schema 中恰好只有 1 个白名单名称/查询类可绑定参数，则安全推导该参数
+    has_non_default_base = False
+    for k, v in norm_base.items():
+        if not isinstance(k, str) or k not in props:
+            has_non_default_base = True
+            break
+        if v is None or (isinstance(v, str) and not v.strip()):
+            continue
+        pinfo = props.get(k)
+        if not (isinstance(pinfo, dict) and "default" in pinfo and _json_equal(v, pinfo["default"])):
+            has_non_default_base = True
+            break
+    if not has_non_default_base:
+        label_bindable = [
+            k for k in props
+            if not _is_non_label_param(k, props.get(k)) and _is_bindable(k)
+        ]
+        if len(label_bindable) == 1:
+            return label_bindable[0]
+
+    return None
+
+
 def validate_and_bind_selection_args(
     sel: Dict[str, Any],
     opt: Dict[str, Any],
@@ -1183,11 +1359,16 @@ def extract_candidates_from_tool_result(
                 "action": tool_name,
                 "base_args": dict(tool_args or {}),
                 "options": opts,
-                "select_param": data.get("select_param") if isinstance(data, dict) else None,
+                "select_param": (
+                    (data.get("select_param") if isinstance(data, dict) else None)
+                    or d.get("select_param")
+                ),
                 "title": data.get("title") if isinstance(data, dict) else None,
                 "action_label": data.get("action_label") if isinstance(data, dict) else None,
                 "cancel_label": data.get("cancel_label") if isinstance(data, dict) else None,
             }
+            if d.get("awaiting_confirm"):
+                ask_spec["awaiting_confirm"] = d.get("awaiting_confirm")
 
     recent_items: List[Dict[str, Any]] = []
     if d.get("ok") is True and data is not None:
